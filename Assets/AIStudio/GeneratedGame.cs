@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 #if UNITY_EDITOR
 using UnityEditor;
 #endif
@@ -9,7 +10,6 @@ public class GeneratedGame : MonoBehaviour
     {
         AddSand,
         DigSand,
-        SmoothSand,
         CompressSand,
         AddWater
     }
@@ -21,13 +21,22 @@ public class GeneratedGame : MonoBehaviour
         SettledSand,
         FirmSand,
         DenseSand,
-        Rock
+        Rock,
+        MoldedSand
     }
 
     private static readonly int[] SandDiagDx = { 1, -1, 0, 0, 1, -1, 1, -1 };
     private static readonly int[] SandDiagDz = { 0, 0, 1, -1, 1, 1, -1, -1 };
     private static readonly int[] WaterLateralDx = { 1, -1, 0, 0, 1, -1, 1, -1 };
     private static readonly int[] WaterLateralDz = { 0, 0, 1, -1, 1, 1, -1, -1 };
+    private static readonly int[] BucketStampHeights =
+    {
+        0, 3, 3, 3, 0,
+        3, 3, 3, 3, 3,
+        3, 3, 3, 3, 3,
+        3, 3, 3, 3, 3,
+        0, 3, 3, 3, 0
+    };
 
     private static GeneratedGame instance;
 
@@ -37,14 +46,18 @@ public class GeneratedGame : MonoBehaviour
 
     private const int TargetFrameRate = 240;
     private const int WaterPassesPerStep = 2;
-    private const int WaterRenderScale = 3;
+    private const int WaterRenderScale = 2;
+    private const int BucketSpan = 5;
+    private const int BucketHalfSpan = BucketSpan / 2;
+    private const float BucketVisualRadius = 0.74f;
+    private const float BucketVisualHeight = 0.46f;
+    private const float BucketWallThickness = 0.05f;
+    private const float BucketFloorHeight = 0.04f;
 
     private const float CellSize = 0.3f;
     private const float CellHeight = 0.14f;
     private const float SimulationStep = 0.03f;
     private const float BrushApplyCooldownMax = 0.04f;
-    private const float MinBrushRadius = 0.7f;
-    private const float MaxBrushRadius = 3.5f;
     private const float WaveDuration = 6.2f;
     private const float CoreNormalizedX = 0.5f;
     private const float CoreNormalizedZ = 0.18f;
@@ -64,9 +77,12 @@ public class GeneratedGame : MonoBehaviour
 
     private byte[] cells;
     private int[] movedStep;
+    private int[] collapseVisit;
     private float[] waterAmount;
     private float[] waterDelta;
     private float[] sourceWaterLevel;
+    private float[] sandDetailA;
+    private float[] sandDetailB;
 
     private Camera gameCamera;
     private GameObject sceneRoot;
@@ -76,10 +92,10 @@ public class GeneratedGame : MonoBehaviour
     private GameObject waveFront;
     private GameObject coreFlagRoot;
     private GameObject preview;
+    private GameObject previewFill;
 
     private Mesh sandMesh;
     private Mesh waterMesh;
-    private MeshCollider sandCollider;
     private MeshRenderer sandRenderer;
     private MeshRenderer waterRenderer;
     private Texture2D sandTexture;
@@ -100,19 +116,23 @@ public class GeneratedGame : MonoBehaviour
     private float cameraYaw = 36f;
     private float cameraPitch = 58f;
     private float cameraDistance = 18f;
-    private float brushRadius = 1.35f;
     private float brushApplyCooldown;
     private float simulationAccumulator;
     private float waveTimeRemaining;
 
+    private readonly int[] bucketPayloadHeights = new int[BucketStampHeights.Length];
+    private readonly List<int> collapseFrontier = new List<int>(128);
+    private readonly List<int> collapseCluster = new List<int>(128);
+    private CellType bucketPackType = CellType.FirmSand;
     private int hoverX;
     private int hoverZ;
     private int simulationStepId;
+    private int bucketFill;
+    private int collapseVisitId;
 
     private bool hasHover;
     private bool sandVisualDirty;
     private bool waterVisualDirty;
-    private bool colliderDirty;
     private bool simulationFlip;
     private bool waterMeshLayoutDirty = true;
     private bool waterNeedsNormals;
@@ -158,7 +178,6 @@ public class GeneratedGame : MonoBehaviour
     private void Update()
     {
         HandleToolHotkeys();
-        HandleBrushHotkeys();
         HandleCamera();
         UpdateHover();
 
@@ -178,7 +197,7 @@ public class GeneratedGame : MonoBehaviour
         }
 
         brushApplyCooldown = Mathf.Max(0f, brushApplyCooldown - Time.deltaTime);
-        HandleBrushInput();
+        HandleToolInput();
 
         simulationAccumulator += Time.deltaTime;
         while (simulationAccumulator >= SimulationStep)
@@ -200,6 +219,7 @@ public class GeneratedGame : MonoBehaviour
     {
         Debug.Assert(GridSizeX > 8 && GridSizeY > 4 && GridSizeZ > 8, "Dot grid must be valid.");
         Debug.Assert(CellSize > 0f && CellHeight > 0f, "Cell size must be valid.");
+        Debug.Assert(BucketStampHeights.Length == BucketSpan * BucketSpan, "Bucket mold must match span.");
         Debug.Assert(DiagonalSlideChance(CellType.DenseSand, 0) < DiagonalSlideChance(CellType.LooseSand, 0), "Dense sand should spread less than loose sand.");
         Debug.Assert(DiagonalSlideChance(CellType.LooseSand, 3) > DiagonalSlideChance(CellType.LooseSand, 0), "Nearby water should make loose sand easier to carry.");
         Debug.Assert(ErosionChance(CellType.LooseSand, 0.9f, 0.4f) > ErosionChance(CellType.DenseSand, 0.9f, 0.4f), "Loose sand should erode faster than dense sand.");
@@ -279,7 +299,6 @@ public class GeneratedGame : MonoBehaviour
 
         var filter = sandSurface.AddComponent<MeshFilter>();
         sandRenderer = sandSurface.AddComponent<MeshRenderer>();
-        sandCollider = sandSurface.AddComponent<MeshCollider>();
 
         sandMesh = new Mesh();
         sandMesh.name = "SandSurfaceMesh";
@@ -333,7 +352,6 @@ public class GeneratedGame : MonoBehaviour
         sandMesh.uv = sandUvs;
         sandMesh.triangles = sandTriangles;
         sandMesh.RecalculateNormals();
-        sandCollider.sharedMesh = sandMesh;
 
         waterSurface = new GameObject("WaterSurface");
         waterSurface.transform.SetParent(sceneRoot.transform, false);
@@ -369,12 +387,54 @@ public class GeneratedGame : MonoBehaviour
 
     private void CreatePreview()
     {
-        preview = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
-        preview.name = "BrushPreview";
+        var prefab = LoadBucketPreviewPrefab();
+        preview = prefab != null
+            ? Instantiate(prefab, sceneRoot.transform, false)
+            : GameObject.CreatePrimitive(PrimitiveType.Cylinder);
+        preview.name = "BucketPreview";
         preview.transform.SetParent(sceneRoot.transform, false);
-        preview.transform.localScale = new Vector3(1f, 0.015f, 1f);
-        Destroy(preview.GetComponent<Collider>());
-        Paint(preview, new Color(1f, 1f, 1f));
+        preview.transform.localScale = Vector3.one;
+        if (prefab == null)
+        {
+            preview.transform.localScale = new Vector3(BucketVisualRadius * 2f, BucketVisualHeight * 0.5f, BucketVisualRadius * 2f);
+            Paint(preview, new Color(0.15f, 0.55f, 0.94f));
+        }
+
+        ClearPreviewColliders();
+
+        previewFill = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
+        previewFill.name = "BucketSandFill";
+        previewFill.transform.SetParent(preview.transform, false);
+        Destroy(previewFill.GetComponent<Collider>());
+        Paint(previewFill, new Color(0.88f, 0.76f, 0.52f));
+    }
+
+    private GameObject LoadBucketPreviewPrefab()
+    {
+        var prefab = Resources.Load<GameObject>("AIStudio/PlasticBucket");
+        if (prefab != null)
+        {
+            return prefab;
+        }
+
+        #if UNITY_EDITOR
+        return AssetDatabase.LoadAssetAtPath<GameObject>("Assets/AIStudio/Art/Props/PlasticBucket/PlasticBucket.prefab");
+        #else
+        return null;
+        #endif
+    }
+
+    private void ClearPreviewColliders()
+    {
+        if (preview == null)
+        {
+            return;
+        }
+
+        foreach (var collider in preview.GetComponentsInChildren<Collider>(true))
+        {
+            Destroy(collider);
+        }
     }
 
     private void CreateCamera()
@@ -406,6 +466,7 @@ public class GeneratedGame : MonoBehaviour
     private void StartNewSession()
     {
         AllocateSimIfNeeded();
+        collapseVisitId = 0;
 
         for (var i = 0; i < cells.Length; i++)
         {
@@ -426,9 +487,11 @@ public class GeneratedGame : MonoBehaviour
 
         waveTimeRemaining = 0f;
         simulationAccumulator = 0f;
+        bucketFill = 0;
+        bucketPackType = CellType.FirmSand;
+        System.Array.Clear(bucketPayloadHeights, 0, bucketPayloadHeights.Length);
         sandVisualDirty = true;
         waterVisualDirty = true;
-        colliderDirty = true;
     }
 
     private void AllocateSimIfNeeded()
@@ -439,6 +502,7 @@ public class GeneratedGame : MonoBehaviour
         {
             cells = new byte[cellCount];
             movedStep = new int[cellCount];
+            collapseVisit = new int[cellCount];
         }
 
         if (waterAmount == null || waterAmount.Length != columnCount)
@@ -446,6 +510,22 @@ public class GeneratedGame : MonoBehaviour
             waterAmount = new float[columnCount];
             waterDelta = new float[columnCount];
             sourceWaterLevel = new float[columnCount];
+            sandDetailA = new float[columnCount];
+            sandDetailB = new float[columnCount];
+            BuildDetailCache();
+        }
+    }
+
+    private void BuildDetailCache()
+    {
+        for (var z = 0; z < GridSizeZ; z++)
+        {
+            for (var x = 0; x < GridSizeX; x++)
+            {
+                var index = ColumnIndex(x, z);
+                sandDetailA[index] = Hash01(x * 73856093 ^ z * 19349663 ^ 0x2d);
+                sandDetailB[index] = Hash01(x * 83492791 ^ z * 297121507 ^ 0x65);
+            }
         }
     }
 
@@ -537,28 +617,11 @@ public class GeneratedGame : MonoBehaviour
         }
         else if (Input.GetKeyDown(KeyCode.Alpha3))
         {
-            activeTool = ToolKind.SmoothSand;
+            activeTool = ToolKind.CompressSand;
         }
         else if (Input.GetKeyDown(KeyCode.Alpha4))
         {
-            activeTool = ToolKind.CompressSand;
-        }
-        else if (Input.GetKeyDown(KeyCode.Alpha5))
-        {
             activeTool = ToolKind.AddWater;
-        }
-    }
-
-    private void HandleBrushHotkeys()
-    {
-        if (Input.GetKeyDown(KeyCode.LeftBracket))
-        {
-            brushRadius = Mathf.Max(MinBrushRadius, brushRadius - 0.18f);
-        }
-
-        if (Input.GetKeyDown(KeyCode.RightBracket))
-        {
-            brushRadius = Mathf.Min(MaxBrushRadius, brushRadius + 0.18f);
         }
     }
 
@@ -642,13 +705,15 @@ public class GeneratedGame : MonoBehaviour
         }
 
         var ray = gameCamera.ScreenPointToRay(Input.mousePosition);
-        if (!Physics.Raycast(ray, out var hit, 300f))
+        // ponytail: brush only needs x/z, so a flat plane is enough and saves mesh-collider rebuilds.
+        var groundPlane = new Plane(Vector3.up, Vector3.zero);
+        if (!groundPlane.Raycast(ray, out var distance))
         {
             return;
         }
 
-        hoverWorldPoint = hit.point;
-        if (!WorldToColumn(hit.point, out hoverX, out hoverZ))
+        hoverWorldPoint = ray.GetPoint(distance);
+        if (!WorldToColumn(hoverWorldPoint, out hoverX, out hoverZ))
         {
             return;
         }
@@ -656,7 +721,7 @@ public class GeneratedGame : MonoBehaviour
         hasHover = true;
     }
 
-    private void HandleBrushInput()
+    private void HandleToolInput()
     {
         if (!hasHover || !Input.GetMouseButton(0) || Input.GetMouseButton(1) || Input.GetMouseButton(2))
         {
@@ -668,61 +733,47 @@ public class GeneratedGame : MonoBehaviour
             return;
         }
 
-        ApplyBrush(hoverWorldPoint);
+        var changed = ApplyToolAt(hoverX, hoverZ);
+        if (!changed)
+        {
+            return;
+        }
+
+        if (activeTool == ToolKind.CompressSand)
+        {
+            brushApplyCooldown = BrushApplyCooldownMax;
+            return;
+        }
+
+        if (activeTool == ToolKind.AddWater)
+        {
+            waterVisualDirty = true;
+        }
+        else
+        {
+            sandVisualDirty = true;
+            waterVisualDirty = true;
+        }
+
         brushApplyCooldown = BrushApplyCooldownMax;
     }
 
-    private void ApplyBrush(Vector3 worldPoint)
-    {
-        var changed = false;
-        for (var z = 0; z < GridSizeZ; z++)
-        {
-            for (var x = 0; x < GridSizeX; x++)
-            {
-                if (!IsInsideBrush(worldPoint, x, z, brushRadius))
-                {
-                    continue;
-                }
-
-                ApplyToolAt(x, z);
-                changed = true;
-            }
-        }
-
-        if (changed)
-        {
-            if (activeTool == ToolKind.AddWater)
-            {
-                waterVisualDirty = true;
-            }
-            else
-            {
-                sandVisualDirty = true;
-                waterVisualDirty = true;
-                colliderDirty = true;
-            }
-        }
-    }
-
-    private void ApplyToolAt(int x, int z)
+    private bool ApplyToolAt(int x, int z)
     {
         switch (activeTool)
         {
             case ToolKind.AddSand:
-                AddSandAt(x, z, 2, false);
-                break;
+                return PlaceBucketAt(x, z);
             case ToolKind.DigSand:
-                DigAt(x, z, 2);
-                break;
-            case ToolKind.SmoothSand:
-                SmoothAt(x, z);
-                break;
+                return ScoopBucketAt(x, z);
             case ToolKind.CompressSand:
-                PackAt(x, z, 2);
-                break;
+                CycleBucketPackLevel();
+                return true;
             case ToolKind.AddWater:
                 AddWaterAt(x, z, 2);
-                break;
+                return true;
+            default:
+                return false;
         }
     }
 
@@ -765,57 +816,165 @@ public class GeneratedGame : MonoBehaviour
         }
     }
 
-    private void SmoothAt(int x, int z)
+    private bool ScoopBucketAt(int centerX, int centerZ)
     {
-        var top = TopSandY(x, z);
-        if (top <= 0)
+        if (bucketFill > 0)
         {
-            return;
+            return false;
         }
 
-        var movedType = GetCell(x, top, z);
-        if (!IsMovableSand(movedType))
-        {
-            return;
-        }
+        System.Array.Clear(bucketPayloadHeights, 0, bucketPayloadHeights.Length);
+        var removed = 0;
+        var totalLevel = 0f;
 
-        var bestX = x;
-        var bestZ = z;
-        var bestTop = top;
-
-        for (var i = 0; i < SandDiagDx.Length; i++)
+        for (var localZ = 0; localZ < BucketSpan; localZ++)
         {
-            var nx = x + SandDiagDx[i];
-            var nz = z + SandDiagDz[i];
-            if (!InBoundsXZ(nx, nz))
+            for (var localX = 0; localX < BucketSpan; localX++)
             {
-                continue;
-            }
+                var x = centerX + localX - BucketHalfSpan;
+                var z = centerZ + localZ - BucketHalfSpan;
+                if (!InBoundsXZ(x, z))
+                {
+                    continue;
+                }
 
-            var neighborTop = TopSandY(nx, nz);
-            if (neighborTop < bestTop)
+                var index = BucketStampIndex(localX, localZ);
+                var targetHeight = BucketStampHeights[index];
+                for (var i = 0; i < targetHeight; i++)
+                {
+                    var top = TopSandY(x, z);
+                    if (top < 0)
+                    {
+                        break;
+                    }
+
+                    var type = GetCell(x, top, z);
+                    if (!IsSand(type) || type == CellType.Rock)
+                    {
+                        break;
+                    }
+
+                    SetCell(x, top, z, CellType.Empty);
+                    bucketPayloadHeights[index]++;
+                    removed++;
+                    totalLevel += SandCompactionLevel(type);
+                }
+            }
+        }
+
+        if (removed <= 0)
+        {
+            return false;
+        }
+
+        bucketFill = removed;
+        var averageLevel = Mathf.RoundToInt(totalLevel / removed);
+        bucketPackType = PackTypeFromLevel(averageLevel);
+        return true;
+    }
+
+    private bool PlaceBucketAt(int centerX, int centerZ)
+    {
+        if (bucketFill <= 0)
+        {
+            return false;
+        }
+
+        if (!TryGetBucketPlacementBaseY(centerX, centerZ, out var baseY))
+        {
+            return false;
+        }
+
+        var payloadHeight = BucketPayloadMaxHeight();
+        if (payloadHeight <= 0 || !CanPlaceExactBucketAt(centerX, centerZ, baseY, payloadHeight))
+        {
+            return false;
+        }
+
+        var placed = 0;
+        for (var layer = 0; layer < payloadHeight; layer++)
+        {
+            for (var localZ = 0; localZ < BucketSpan; localZ++)
             {
-                bestTop = neighborTop;
-                bestX = nx;
-                bestZ = nz;
+                for (var localX = 0; localX < BucketSpan; localX++)
+                {
+                    var index = BucketStampIndex(localX, localZ);
+                    if (bucketPayloadHeights[index] <= layer)
+                    {
+                        continue;
+                    }
+
+                    var x = centerX + localX - BucketHalfSpan;
+                    var z = centerZ + localZ - BucketHalfSpan;
+                    var targetY = baseY + layer;
+                    SetCell(x, targetY, z, CellType.MoldedSand);
+                    placed++;
+                }
             }
         }
 
-        if (bestTop >= top - 1)
+        bucketFill = 0;
+        System.Array.Clear(bucketPayloadHeights, 0, bucketPayloadHeights.Length);
+
+        return placed > 0;
+    }
+
+    private bool TryGetBucketPlacementBaseY(int centerX, int centerZ, out int baseY)
+    {
+        baseY = -1;
+        var foundSupport = false;
+
+        for (var localZ = 0; localZ < BucketSpan; localZ++)
         {
-            return;
+            for (var localX = 0; localX < BucketSpan; localX++)
+            {
+                var index = BucketStampIndex(localX, localZ);
+                if (bucketPayloadHeights[index] <= 0)
+                {
+                    continue;
+                }
+
+                var x = centerX + localX - BucketHalfSpan;
+                var z = centerZ + localZ - BucketHalfSpan;
+                if (!InBoundsXZ(x, z))
+                {
+                    continue;
+                }
+
+                foundSupport = true;
+                baseY = Mathf.Max(baseY, TopOccupiedY(x, z) + 1);
+            }
         }
 
-        SetCell(x, top, z, CellType.Empty);
+        return foundSupport && baseY >= 0 && baseY < GridSizeY;
+    }
 
-        var targetY = Mathf.Clamp(bestTop + 1, 0, GridSizeY - 1);
-        if (GetCell(bestX, targetY, bestZ) == CellType.Empty)
+    private bool CanPlaceExactBucketAt(int centerX, int centerZ, int baseY, int maxHeight)
+    {
+        for (var layer = 0; layer < maxHeight; layer++)
         {
-            SetCell(bestX, targetY, bestZ, movedType);
-            return;
+            for (var localZ = 0; localZ < BucketSpan; localZ++)
+            {
+                for (var localX = 0; localX < BucketSpan; localX++)
+                {
+                    var index = BucketStampIndex(localX, localZ);
+                    if (bucketPayloadHeights[index] <= layer)
+                    {
+                        continue;
+                    }
+
+                    var x = centerX + localX - BucketHalfSpan;
+                    var z = centerZ + localZ - BucketHalfSpan;
+                    var targetY = baseY + layer;
+                    if (!InBounds(x, targetY, z) || GetCell(x, targetY, z) != CellType.Empty)
+                    {
+                        return false;
+                    }
+                }
+            }
         }
 
-        SetCell(x, top, z, movedType);
+        return true;
     }
 
     private void PackAt(int x, int z, int depth)
@@ -832,6 +991,11 @@ public class GeneratedGame : MonoBehaviour
             SetCell(x, y, z, PromoteSand(type));
             packed++;
         }
+    }
+
+    private void CycleBucketPackLevel()
+    {
+        bucketPackType = bucketPackType == CellType.Rock ? CellType.LooseSand : PromoteSand(bucketPackType);
     }
 
     private void AddWaterAt(int x, int z, int amount)
@@ -854,7 +1018,8 @@ public class GeneratedGame : MonoBehaviour
             waterChanged |= ApplyWaterDelta();
         }
 
-        var sandChanged = TryErodeSand();
+        var sandChanged = TryErodeMoldedSand();
+        sandChanged |= TryErodeSand();
         sandChanged |= StepSandDots();
         simulationFlip = !simulationFlip;
 
@@ -866,7 +1031,6 @@ public class GeneratedGame : MonoBehaviour
         if (sandChanged)
         {
             sandVisualDirty = true;
-            colliderDirty = true;
         }
     }
 
@@ -1008,6 +1172,56 @@ public class GeneratedGame : MonoBehaviour
         return changed;
     }
 
+    private bool TryErodeMoldedSand()
+    {
+        var changed = false;
+        for (var z = 0; z < GridSizeZ; z++)
+        {
+            for (var x = 0; x < GridSizeX; x++)
+            {
+                var water = waterAmount[ColumnIndex(x, z)];
+                if (water < 0.22f)
+                {
+                    continue;
+                }
+
+                if (!TryGetMoldedColumnRange(x, z, out var bottomY, out var topY))
+                {
+                    continue;
+                }
+
+                if (!FindLowestFlowNeighbor(x, z, out var nx, out var nz, out var neighborHeight))
+                {
+                    continue;
+                }
+
+                var slope = CombinedHeight(x, z) - neighborHeight;
+                if (slope < 0.05f)
+                {
+                    continue;
+                }
+
+                var exposedSides = CountMoldedExposedSides(x, z, bottomY);
+                if (exposedSides <= 0)
+                {
+                    continue;
+                }
+
+                var breakChance = Mathf.Clamp01(0.04f + water * 0.11f + slope * 0.22f + exposedSides * 0.1f);
+                if (Random.value > breakChance)
+                {
+                    continue;
+                }
+
+                changed |= UndercutSupportColumn(nx, nz, bottomY);
+                changed |= ReleaseMoldedColumn(x, z, bottomY, topY, water);
+                changed |= TryCollapseMoldedClusterAround(x, z, water);
+            }
+        }
+
+        return changed;
+    }
+
     private bool ApplyWaterDelta()
     {
         var changed = false;
@@ -1143,6 +1357,259 @@ public class GeneratedGame : MonoBehaviour
         return bestX >= 0;
     }
 
+    private bool TryGetMoldedColumnRange(int x, int z, out int bottomY, out int topY)
+    {
+        bottomY = -1;
+        topY = -1;
+        for (var y = 0; y < GridSizeY; y++)
+        {
+            if (GetCell(x, y, z) != CellType.MoldedSand)
+            {
+                continue;
+            }
+
+            if (bottomY < 0)
+            {
+                bottomY = y;
+            }
+
+            topY = y;
+        }
+
+        return bottomY >= 0;
+    }
+
+    private int CountMoldedExposedSides(int x, int z, int bottomY)
+    {
+        var exposed = 0;
+        if (!InBoundsXZ(x + 1, z) || TopOccupiedY(x + 1, z) < bottomY) exposed++;
+        if (!InBoundsXZ(x - 1, z) || TopOccupiedY(x - 1, z) < bottomY) exposed++;
+        if (!InBoundsXZ(x, z + 1) || TopOccupiedY(x, z + 1) < bottomY) exposed++;
+        if (!InBoundsXZ(x, z - 1) || TopOccupiedY(x, z - 1) < bottomY) exposed++;
+        return exposed;
+    }
+
+    private bool UndercutSupportColumn(int x, int z, int referenceBottomY)
+    {
+        if (!InBoundsXZ(x, z))
+        {
+            return false;
+        }
+
+        var maxY = Mathf.Clamp(referenceBottomY - 1, 0, GridSizeY - 1);
+        for (var y = maxY; y >= 0; y--)
+        {
+            var type = GetCell(x, y, z);
+            if (!IsMovableSand(type))
+            {
+                continue;
+            }
+
+            SetCell(x, y, z, CellType.Empty);
+            return true;
+        }
+
+        return false;
+    }
+
+    private bool ReleaseMoldedColumn(int x, int z, int bottomY, int topY, float water)
+    {
+        var changed = false;
+        for (var y = bottomY; y <= topY; y++)
+        {
+            if (GetCell(x, y, z) != CellType.MoldedSand)
+            {
+                continue;
+            }
+
+            var nextType = water > 0.55f || y >= topY - 1
+                ? CellType.LooseSand
+                : CellType.SettledSand;
+            SetCell(x, y, z, nextType);
+            changed = true;
+        }
+
+        return changed;
+    }
+
+    private bool TryCollapseMoldedClusterAround(int centerX, int centerZ, float water)
+    {
+        for (var dz = -1; dz <= 1; dz++)
+        {
+            for (var dx = -1; dx <= 1; dx++)
+            {
+                var x = centerX + dx;
+                var z = centerZ + dz;
+                if (!InBoundsXZ(x, z) || !TryGetMoldedColumnRange(x, z, out _, out var topY))
+                {
+                    continue;
+                }
+
+                if (TryCollapseMoldedClusterAt(x, topY, z, water))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private bool TryCollapseMoldedClusterAt(int startX, int startY, int startZ, float water)
+    {
+        if (!InBounds(startX, startY, startZ) || GetCell(startX, startY, startZ) != CellType.MoldedSand)
+        {
+            return false;
+        }
+
+        BeginCollapseVisit();
+        collapseFrontier.Clear();
+        collapseCluster.Clear();
+        var startIndex = CellIndex(startX, startY, startZ);
+        collapseVisit[startIndex] = collapseVisitId;
+        collapseFrontier.Add(startIndex);
+        var lowestY = startY;
+        var highestY = startY;
+
+        for (var i = 0; i < collapseFrontier.Count; i++)
+        {
+            var index = collapseFrontier[i];
+            collapseCluster.Add(index);
+            DecodeCellIndex(index, out var x, out var y, out var z);
+            lowestY = Mathf.Min(lowestY, y);
+            highestY = Mathf.Max(highestY, y);
+
+            TryAddMoldedNeighbor(x + 1, y, z);
+            TryAddMoldedNeighbor(x - 1, y, z);
+            TryAddMoldedNeighbor(x, y + 1, z);
+            TryAddMoldedNeighbor(x, y - 1, z);
+            TryAddMoldedNeighbor(x, y, z + 1);
+            TryAddMoldedNeighbor(x, y, z - 1);
+        }
+
+        var baseCells = 0;
+        var supportedCells = 0;
+        for (var i = 0; i < collapseCluster.Count; i++)
+        {
+            DecodeCellIndex(collapseCluster[i], out var x, out var y, out var z);
+            if (y != lowestY)
+            {
+                continue;
+            }
+
+            baseCells++;
+            if (y == 0 || GetCell(x, y - 1, z) != CellType.Empty)
+            {
+                supportedCells++;
+            }
+        }
+
+        if (baseCells == 0)
+        {
+            return false;
+        }
+
+        var supportRatio = supportedCells / (float)baseCells;
+        var collapseThreshold = Mathf.Clamp01(0.78f - water * 0.25f);
+        if (supportRatio >= collapseThreshold)
+        {
+            return false;
+        }
+
+        var heightSpan = Mathf.Max(1, highestY - lowestY);
+        for (var i = 0; i < collapseCluster.Count; i++)
+        {
+            DecodeCellIndex(collapseCluster[i], out var x, out var y, out var z);
+            var height01 = (y - lowestY) / (float)heightSpan;
+            var nextType = height01 > 0.58f ? CellType.LooseSand : CellType.SettledSand;
+            SetCell(x, y, z, nextType);
+        }
+
+        return true;
+    }
+
+    private void BeginCollapseVisit()
+    {
+        collapseVisitId++;
+        if (collapseVisitId != int.MaxValue)
+        {
+            return;
+        }
+
+        System.Array.Clear(collapseVisit, 0, collapseVisit.Length);
+        collapseVisitId = 1;
+    }
+
+    private void TryAddMoldedNeighbor(int x, int y, int z)
+    {
+        if (!InBounds(x, y, z) || GetCell(x, y, z) != CellType.MoldedSand)
+        {
+            return;
+        }
+
+        var index = CellIndex(x, y, z);
+        if (collapseVisit[index] == collapseVisitId)
+        {
+            return;
+        }
+
+        collapseVisit[index] = collapseVisitId;
+        collapseFrontier.Add(index);
+    }
+
+    private void DecodeCellIndex(int index, out int x, out int y, out int z)
+    {
+        x = index % GridSizeX;
+        var yz = index / GridSizeX;
+        y = yz % GridSizeY;
+        z = yz / GridSizeY;
+    }
+
+    private float DetailNoiseAt(int x, int z)
+    {
+        return sandDetailA[ColumnIndex(x, z)];
+    }
+
+    private float DetailNoise2At(int x, int z)
+    {
+        return sandDetailB[ColumnIndex(x, z)];
+    }
+
+    private float SampleDetailBilinear(float sampleX, float sampleZ, float[] detail)
+    {
+        sampleX = Mathf.Clamp(sampleX, 0f, GridSizeX - 1f);
+        sampleZ = Mathf.Clamp(sampleZ, 0f, GridSizeZ - 1f);
+
+        var x0 = Mathf.FloorToInt(sampleX);
+        var z0 = Mathf.FloorToInt(sampleZ);
+        var x1 = Mathf.Min(GridSizeX - 1, x0 + 1);
+        var z1 = Mathf.Min(GridSizeZ - 1, z0 + 1);
+        var tx = sampleX - x0;
+        var tz = sampleZ - z0;
+
+        var a = detail[ColumnIndex(x0, z0)];
+        var b = detail[ColumnIndex(x1, z0)];
+        var c = detail[ColumnIndex(x0, z1)];
+        var d = detail[ColumnIndex(x1, z1)];
+        var top = Mathf.Lerp(a, b, tx);
+        var bottom = Mathf.Lerp(c, d, tx);
+        return Mathf.Lerp(top, bottom, tz);
+    }
+
+    private float Hash01(int seed)
+    {
+        unchecked
+        {
+            var x = (uint)seed;
+            x ^= x >> 16;
+            x *= 0x7feb352d;
+            x ^= x >> 15;
+            x *= 0x846ca68b;
+            x ^= x >> 16;
+            return (x & 0x00ffffff) / 16777215f;
+        }
+    }
+
     private float CombinedHeight(int x, int z)
     {
         return SandSurfaceHeight(x, z) + waterAmount[ColumnIndex(x, z)] * CellHeight;
@@ -1180,12 +1647,17 @@ public class GeneratedGame : MonoBehaviour
 
     private float DiagonalSlideChance(CellType type, int waterNeighbors)
     {
+        if (type == CellType.MoldedSand)
+        {
+            return 0f;
+        }
+
         return Mathf.Clamp01(0.86f - SandLevel01(type) * 0.72f + waterNeighbors * 0.06f);
     }
 
     private float ErosionChance(CellType type, float water, float slope)
     {
-        if (type == CellType.Rock)
+        if (type == CellType.Rock || type == CellType.MoldedSand)
         {
             return 0f;
         }
@@ -1223,18 +1695,9 @@ public class GeneratedGame : MonoBehaviour
             }
         }
 
-        sandMesh.Clear();
         sandMesh.vertices = sandVertices;
-        sandMesh.uv = sandUvs;
-        sandMesh.triangles = sandTriangles;
         sandMesh.RecalculateNormals();
-
-        if (colliderDirty)
-        {
-            sandCollider.sharedMesh = null;
-            sandCollider.sharedMesh = sandMesh;
-            colliderDirty = false;
-        }
+        sandMesh.RecalculateBounds();
     }
 
     private void BuildSandTexture()
@@ -1316,21 +1779,29 @@ public class GeneratedGame : MonoBehaviour
             }
         }
 
-        waterMesh.Clear();
-        waterMesh.vertices = waterVertices;
-        waterMesh.uv = waterUvs;
-        waterMesh.triangles = waterTriangles;
+        if (waterMeshLayoutDirty)
+        {
+            waterMesh.Clear();
+            waterMesh.vertices = waterVertices;
+            waterMesh.uv = waterUvs;
+            waterMesh.triangles = waterTriangles;
+        }
+        else
+        {
+            waterMesh.vertices = waterVertices;
+        }
+
         if (waterNeedsNormals)
         {
             waterMesh.RecalculateNormals();
         }
+        else
+        {
+            waterMesh.RecalculateBounds();
+        }
 
         waterTexture.SetPixels(waterPixels);
         waterTexture.Apply(false, false);
-        if (waterRenderer.sharedMaterial != null)
-        {
-            waterRenderer.sharedMaterial.mainTexture = waterTexture;
-        }
 
         waterMeshLayoutDirty = false;
     }
@@ -1361,6 +1832,11 @@ public class GeneratedGame : MonoBehaviour
         waterVertices = new Vector3[vertexCount];
         waterUvs = new Vector2[vertexCount];
         waterTriangles = new int[triangleCount];
+        if (waterRenderer != null && waterRenderer.sharedMaterial != null)
+        {
+            waterRenderer.sharedMaterial.mainTexture = waterTexture;
+        }
+
         waterMeshLayoutDirty = true;
     }
 
@@ -1387,7 +1863,9 @@ public class GeneratedGame : MonoBehaviour
     private float SampleVertexSandHeight(int vertexX, int vertexZ)
     {
         float sum = 0f;
+        float maxHeight = 0f;
         var count = 0;
+        var hardEdge = false;
         for (var dz = -1; dz <= 0; dz++)
         {
             for (var dx = -1; dx <= 0; dx++)
@@ -1399,7 +1877,15 @@ public class GeneratedGame : MonoBehaviour
                     continue;
                 }
 
-                sum += SandSurfaceHeight(x, z);
+                var height = SandSurfaceHeight(x, z);
+                sum += height;
+                maxHeight = Mathf.Max(maxHeight, height);
+                var top = TopSandY(x, z);
+                if (top >= 0 && GetCell(x, top, z) == CellType.MoldedSand)
+                {
+                    hardEdge = true;
+                }
+
                 count++;
             }
         }
@@ -1407,6 +1893,11 @@ public class GeneratedGame : MonoBehaviour
         if (count == 0)
         {
             return 0f;
+        }
+
+        if (hardEdge)
+        {
+            return maxHeight;
         }
 
         return sum / count;
@@ -1489,12 +1980,17 @@ public class GeneratedGame : MonoBehaviour
         var alpha = Mathf.Clamp01((amount - 0.012f) * 2.2f) * 0.62f;
         var foam = Mathf.Clamp01((amount - 0.035f) * 1.6f);
         var shimmer = Mathf.Clamp01(0.5f + Mathf.Sin(sampleX * 1.1f + sampleZ * 1.3f) * 0.5f);
+        var detail = SampleDetailBilinear(sampleX, sampleZ, sandDetailA);
+        var detail2 = SampleDetailBilinear(sampleX * 0.72f + 0.37f, sampleZ * 0.72f + 0.11f, sandDetailB);
         var shallow = new Color(0.8f, 0.94f, 1f, alpha * 0.72f);
         var mid = new Color(0.34f, 0.67f, 0.92f, alpha * 0.9f);
         var deep = new Color(0.14f, 0.42f, 0.74f, alpha);
         var color = Color.Lerp(shallow, mid, Mathf.Clamp01(amount * 1.1f));
         color = Color.Lerp(color, deep, foam * 0.85f);
-        color = Color.Lerp(color, new Color(0.92f, 0.98f, 1f, color.a), shimmer * 0.08f);
+        var sparkle = Mathf.Clamp01((detail - 0.68f) * 2.8f + shimmer * 0.45f);
+        var foamLine = Mathf.Clamp01((detail2 - 0.56f) * 1.9f + foam * 0.7f);
+        color = Color.Lerp(color, new Color(0.92f, 0.98f, 1f, color.a), sparkle * 0.11f);
+        color = Color.Lerp(color, new Color(0.86f, 0.97f, 1f, color.a), foamLine * 0.08f);
         return color;
     }
 
@@ -1520,6 +2016,8 @@ public class GeneratedGame : MonoBehaviour
         var topType = GetCell(x, top, z);
         var compaction = ColumnCompaction01(x, z);
         var waterDepth = WaterDepthAt(x, z);
+        var detail = DetailNoiseAt(x, z);
+        var detail2 = DetailNoise2At(x, z);
         var baseColor = new Color(0.9f, 0.77f, 0.52f);
         var carvedColor = new Color(0.73f, 0.62f, 0.45f);
         var denseColor = new Color(0.62f, 0.51f, 0.37f);
@@ -1531,12 +2029,22 @@ public class GeneratedGame : MonoBehaviour
         {
             color = Color.Lerp(color, rockColor, 0.9f);
         }
+        else if (topType == CellType.MoldedSand)
+        {
+            color = Color.Lerp(color, denseColor, 0.82f);
+        }
 
         if (waterDepth > 0)
         {
             color = Color.Lerp(color, new Color(0.33f, 0.53f, 0.73f), Mathf.Clamp01(0.1f + waterDepth * 0.03f));
         }
 
+        var contour = 1f - Mathf.Abs(Mathf.Repeat((top + 1) * 0.37f + detail2 * 0.7f, 1f) - 0.5f) * 2f;
+        var grain = Mathf.Lerp(0.93f, 1.07f, detail);
+        color *= grain;
+        color = Color.Lerp(color, color * 0.84f, contour * (0.08f + compaction * 0.05f));
+        var speckle = Mathf.Clamp01((detail2 - 0.8f) * 4.5f);
+        color = Color.Lerp(color, new Color(0.97f, 0.87f, 0.63f), speckle * 0.07f);
         return color;
     }
 
@@ -1559,14 +2067,41 @@ public class GeneratedGame : MonoBehaviour
             return;
         }
 
-        preview.SetActive(hasHover);
-        if (!hasHover)
+        var showBucket = hasHover && (activeTool == ToolKind.AddSand || activeTool == ToolKind.DigSand);
+        preview.SetActive(showBucket);
+        if (!showBucket)
         {
             return;
         }
 
-        preview.transform.position = new Vector3(hoverWorldPoint.x, SandSurfaceHeight(hoverX, hoverZ) + 0.02f, hoverWorldPoint.z);
-        preview.transform.localScale = new Vector3(brushRadius * 2f, 0.015f, brushRadius * 2f);
+        var baseHeight = SandSurfaceHeight(hoverX, hoverZ);
+        var previewY = activeTool == ToolKind.AddSand
+            ? baseHeight + BucketVisualHeight
+            : baseHeight;
+        var previewPosition = new Vector3(GridLocalX(hoverX), previewY, GridLocalZ(hoverZ));
+        preview.transform.position = previewPosition;
+        preview.transform.rotation = activeTool == ToolKind.AddSand
+            ? Quaternion.Euler(180f, 0f, 0f)
+            : Quaternion.identity;
+
+        if (previewFill == null)
+        {
+            return;
+        }
+
+        var showFill = activeTool == ToolKind.DigSand && bucketFill > 0;
+        previewFill.SetActive(showFill);
+        if (!showFill)
+        {
+            return;
+        }
+
+        var fill01 = Mathf.Clamp01(bucketFill / (float)BucketCapacity());
+        var fillHeight = Mathf.Max(BucketFloorHeight, (BucketVisualHeight - BucketFloorHeight * 1.6f) * fill01);
+        var innerRadius = BucketVisualRadius - BucketWallThickness - 0.01f;
+        previewFill.transform.localPosition = new Vector3(0f, BucketFloorHeight + fillHeight * 0.5f, 0f);
+        previewFill.transform.localRotation = Quaternion.identity;
+        previewFill.transform.localScale = new Vector3(innerRadius * 2f, fillHeight * 0.5f, innerRadius * 2f);
     }
 
     private void UpdateWaveVisual()
@@ -1593,13 +2128,11 @@ public class GeneratedGame : MonoBehaviour
         switch (activeTool)
         {
             case ToolKind.AddSand:
-                return "Add Sand";
+                return "Place Mold";
             case ToolKind.DigSand:
-                return "Dig";
-            case ToolKind.SmoothSand:
-                return "Smooth";
+                return "Scoop Bucket";
             case ToolKind.CompressSand:
-                return "Compress";
+                return "Pack Level";
             case ToolKind.AddWater:
                 return "Add Water";
             default:
@@ -1620,7 +2153,8 @@ public class GeneratedGame : MonoBehaviour
             "  Sand " + Mathf.Max(0, topSand + 1) +
             "  Water " + WaterDepthAt(hoverX, hoverZ).ToString("0.0") +
             "  State " + SandStateLabel(topType) +
-            "  Pack " + ColumnCompaction01(hoverX, hoverZ).ToString("0.00") +
+            "  Bucket " + bucketFill + "/" + BucketCapacity() +
+            "  Mold " + SandStateLabel(bucketPackType) +
             "  Flow " + WaterInfluenceAt(hoverX, hoverZ);
     }
 
@@ -1641,10 +2175,10 @@ public class GeneratedGame : MonoBehaviour
         GUI.Label(new Rect(hudRect.x + 12f, hudRect.y + 10f, hudRect.width - 24f, 24f), title);
         GUI.Label(new Rect(hudRect.x + 12f, hudRect.y + 34f, hudRect.width - 24f, 38f), objective);
         GUI.Label(new Rect(hudRect.x + 12f, hudRect.y + 72f, hudRect.width - 24f, 22f), templateNote);
-        GUI.Label(new Rect(hudRect.x + 12f, hudRect.y + 96f, hudRect.width - 24f, 22f), "Tool: " + ActiveToolLabel() + "  Brush: " + brushRadius.ToString("0.0"));
+        GUI.Label(new Rect(hudRect.x + 12f, hudRect.y + 96f, hudRect.width - 24f, 22f), "Tool: " + ActiveToolLabel() + "  Bucket: " + bucketFill + "/" + BucketCapacity() + "  Pack: " + SandStateLabel(bucketPackType));
         GUI.Label(new Rect(hudRect.x + 12f, hudRect.y + 120f, hudRect.width - 24f, 22f), WaveStatus());
         GUI.Label(new Rect(hudRect.x + 12f, hudRect.y + 144f, hudRect.width - 24f, 22f), HoverInfo());
-        GUI.Label(new Rect(hudRect.x + 12f, hudRect.y + 166f, hudRect.width - 24f, 22f), "1 Add  2 Dig  3 Smooth  4 Compress  5 Water  |  [ ] brush  |  Space wave");
+        GUI.Label(new Rect(hudRect.x + 12f, hudRect.y + 166f, hudRect.width - 24f, 22f), "1 Place  2 Scoop  3 Pack level  4 Water  |  LMB act  |  Space wave");
 
         if (GUI.Button(ResetButtonRect(), "Reset Sand"))
         {
@@ -1663,11 +2197,10 @@ public class GeneratedGame : MonoBehaviour
     {
         var rect = ToolbarRect();
         GUI.Box(rect, "");
-        DrawToolButton(new Rect(rect.x + 12f, rect.y + 12f, 116f, 32f), ToolKind.AddSand, "1 Add");
-        DrawToolButton(new Rect(rect.x + 136f, rect.y + 12f, 116f, 32f), ToolKind.DigSand, "2 Dig");
-        DrawToolButton(new Rect(rect.x + 260f, rect.y + 12f, 116f, 32f), ToolKind.SmoothSand, "3 Smooth");
-        DrawToolButton(new Rect(rect.x + 384f, rect.y + 12f, 116f, 32f), ToolKind.CompressSand, "4 Compress");
-        DrawToolButton(new Rect(rect.x + 508f, rect.y + 12f, 116f, 32f), ToolKind.AddWater, "5 Water");
+        DrawToolButton(new Rect(rect.x + 12f, rect.y + 12f, 116f, 32f), ToolKind.AddSand, "1 Place");
+        DrawToolButton(new Rect(rect.x + 136f, rect.y + 12f, 116f, 32f), ToolKind.DigSand, "2 Scoop");
+        DrawToolButton(new Rect(rect.x + 260f, rect.y + 12f, 116f, 32f), ToolKind.CompressSand, "3 Pack");
+        DrawToolButton(new Rect(rect.x + 384f, rect.y + 12f, 116f, 32f), ToolKind.AddWater, "4 Water");
     }
 
     private void DrawToolButton(Rect rect, ToolKind tool, string label)
@@ -1811,7 +2344,7 @@ public class GeneratedGame : MonoBehaviour
 
     private bool IsSand(CellType type)
     {
-        return type >= CellType.LooseSand && type <= CellType.Rock;
+        return type >= CellType.LooseSand && type <= CellType.MoldedSand;
     }
 
     private bool IsMovableSand(CellType type)
@@ -1826,12 +2359,17 @@ public class GeneratedGame : MonoBehaviour
             return 0f;
         }
 
+        if (type == CellType.MoldedSand)
+        {
+            return 1f;
+        }
+
         return ((int)type - (int)CellType.LooseSand) / 4f;
     }
 
     private CellType PromoteSand(CellType type)
     {
-        if (!IsSand(type))
+        if (!IsSand(type) || type == CellType.MoldedSand)
         {
             return type;
         }
@@ -1841,7 +2379,7 @@ public class GeneratedGame : MonoBehaviour
 
     private CellType DemoteSand(CellType type)
     {
-        if (!IsSand(type))
+        if (!IsSand(type) || type == CellType.MoldedSand)
         {
             return type;
         }
@@ -1863,9 +2401,64 @@ public class GeneratedGame : MonoBehaviour
                 return "Dense";
             case CellType.Rock:
                 return "Rock";
+            case CellType.MoldedSand:
+                return "Mold";
             default:
                 return "-";
         }
+    }
+
+    private CellType PackTypeFromLevel(int level)
+    {
+        return (CellType)((int)CellType.LooseSand + Mathf.Clamp(level, 0, 4));
+    }
+
+    private int BucketStampIndex(int localX, int localZ)
+    {
+        return localX + BucketSpan * localZ;
+    }
+
+    private int BucketPayloadMaxHeight()
+    {
+        var maxHeight = 0;
+        for (var i = 0; i < bucketPayloadHeights.Length; i++)
+        {
+            maxHeight = Mathf.Max(maxHeight, bucketPayloadHeights[i]);
+        }
+
+        return maxHeight;
+    }
+
+    private int BucketMaxHeight()
+    {
+        var maxHeight = 0;
+        for (var i = 0; i < BucketStampHeights.Length; i++)
+        {
+            maxHeight = Mathf.Max(maxHeight, BucketStampHeights[i]);
+        }
+
+        return maxHeight;
+    }
+
+    private int SandCompactionLevel(CellType type)
+    {
+        if (type == CellType.MoldedSand)
+        {
+            return (int)CellType.DenseSand - (int)CellType.LooseSand;
+        }
+
+        return Mathf.Clamp((int)type - (int)CellType.LooseSand, 0, (int)CellType.Rock - (int)CellType.LooseSand);
+    }
+
+    private int BucketCapacity()
+    {
+        var total = 0;
+        for (var i = 0; i < BucketStampHeights.Length; i++)
+        {
+            total += BucketStampHeights[i];
+        }
+
+        return total;
     }
 
     private int WaterNeighborCount(int x, int y, int z)
@@ -1946,14 +2539,6 @@ public class GeneratedGame : MonoBehaviour
         return count > 0f ? total / count : 0f;
     }
 
-    private bool IsInsideBrush(Vector3 worldPoint, int x, int z, float radius)
-    {
-        var center = ColumnCenter(x, z);
-        center.y = 0f;
-        worldPoint.y = 0f;
-        return Vector3.Distance(center, worldPoint) <= radius;
-    }
-
     private bool WorldToColumn(Vector3 worldPoint, out int x, out int z)
     {
         var localX = worldPoint.x + GridSizeX * CellSize * 0.5f;
@@ -1961,11 +2546,6 @@ public class GeneratedGame : MonoBehaviour
         x = Mathf.FloorToInt(localX / CellSize);
         z = Mathf.FloorToInt(localZ / CellSize);
         return InBoundsXZ(x, z);
-    }
-
-    private Vector3 ColumnCenter(int x, int z)
-    {
-        return new Vector3(GridLocalX(x), 0f, GridLocalZ(z));
     }
 
     private float GridLocalX(int x)
