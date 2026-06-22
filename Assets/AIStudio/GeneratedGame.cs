@@ -35,8 +35,9 @@ public class GeneratedGame : MonoBehaviour
     private const int GridSizeY = 22;
     private const int GridSizeZ = 42;
 
+    private const int TargetFrameRate = 240;
     private const int WaterPassesPerStep = 2;
-    private const int WaterRenderScale = 5;
+    private const int WaterRenderScale = 3;
 
     private const float CellSize = 0.3f;
     private const float CellHeight = 0.14f;
@@ -86,6 +87,9 @@ public class GeneratedGame : MonoBehaviour
     private Vector3[] sandVertices;
     private Vector2[] sandUvs;
     private int[] sandTriangles;
+    private Vector3[] waterVertices;
+    private Vector2[] waterUvs;
+    private int[] waterTriangles;
     private Color[] sandPixels;
     private Color[] waterPixels;
 
@@ -110,6 +114,8 @@ public class GeneratedGame : MonoBehaviour
     private bool waterVisualDirty;
     private bool colliderDirty;
     private bool simulationFlip;
+    private bool waterMeshLayoutDirty = true;
+    private bool waterNeedsNormals;
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
     private static void Boot()
@@ -133,7 +139,9 @@ public class GeneratedGame : MonoBehaviour
         }
 
         instance = this;
-        Application.targetFrameRate = 60;
+        useGUILayout = false;
+        QualitySettings.vSyncCount = 0;
+        Application.targetFrameRate = TargetFrameRate;
         SelfCheck();
         BuildScene();
         StartNewSession();
@@ -185,7 +193,6 @@ public class GeneratedGame : MonoBehaviour
             SyncSandVisuals();
         }
 
-        UpdateCoreFlagPosition();
         UpdatePreview();
     }
 
@@ -254,6 +261,7 @@ public class GeneratedGame : MonoBehaviour
         seaBlock.transform.position = new Vector3(0f, 0.16f, GridLocalZ(GridSizeZ - 1) + 2.2f);
         seaBlock.transform.localScale = new Vector3(24f, 0.36f, 7f);
         Paint(seaBlock, new Color(0.33f, 0.56f, 0.73f));
+        Destroy(seaBlock.GetComponent<Collider>());
 
         waveFront = GameObject.CreatePrimitive(PrimitiveType.Cube);
         waveFront.name = "WaveFront";
@@ -261,6 +269,7 @@ public class GeneratedGame : MonoBehaviour
         waveFront.transform.position = new Vector3(0f, 0.44f, GridLocalZ(GridSizeZ - 2));
         waveFront.transform.localScale = new Vector3(GridSizeX * CellSize, 0.42f, CellSize * 1.3f);
         Paint(waveFront, new Color(0.42f, 0.68f, 0.82f));
+        Destroy(waveFront.GetComponent<Collider>());
     }
 
     private void CreateSandSurface()
@@ -334,7 +343,8 @@ public class GeneratedGame : MonoBehaviour
         waterMesh.name = "WaterSurfaceMesh";
         waterMesh.MarkDynamic();
         waterFilter.sharedMesh = waterMesh;
-        waterRenderer.sharedMaterial = CreateTransparentMaterial(new Color(0.35f, 0.62f, 0.88f, 0.56f));
+        waterRenderer.sharedMaterial = CreateWaterMaterial(new Color(0.35f, 0.62f, 0.88f, 0.56f));
+        waterRenderer.enabled = false;
     }
 
     private void CreateCoreFlag()
@@ -375,6 +385,8 @@ public class GeneratedGame : MonoBehaviour
         gameCamera.tag = "MainCamera";
         gameCamera.clearFlags = CameraClearFlags.SolidColor;
         gameCamera.backgroundColor = new Color(0.69f, 0.84f, 0.92f);
+        gameCamera.allowHDR = false;
+        gameCamera.allowMSAA = false;
         gameCamera.nearClipPlane = 0.03f;
         gameCamera.farClipPlane = 300f;
         UpdateCameraTransform();
@@ -1246,54 +1258,52 @@ public class GeneratedGame : MonoBehaviour
         var renderZ = GridSizeZ * WaterRenderScale;
         if (!HasVisibleWater())
         {
+            waterRenderer.enabled = false;
             waterMesh.Clear();
-            if (waterTexture != null)
-            {
-                System.Array.Clear(waterPixels, 0, waterPixels.Length);
-                waterTexture.SetPixels(waterPixels);
-                waterTexture.Apply(false, false);
-            }
             return;
         }
 
+        waterRenderer.enabled = true;
         EnsureWaterRenderBuffers(renderX, renderZ);
 
-        var vertexCount = (renderX + 1) * (renderZ + 1);
-        var vertices = new Vector3[vertexCount];
-        var uv = new Vector2[vertexCount];
-        var triangles = new int[renderX * renderZ * 6];
         var vertexIndex = 0;
         for (var z = 0; z <= renderZ; z++)
         {
             for (var x = 0; x <= renderX; x++)
             {
-                vertices[vertexIndex] = new Vector3(
-                    WaterVertexLocalX(x, renderX),
-                    SampleVertexWaterHeight(x, z, renderX, renderZ),
-                    WaterVertexLocalZ(z, renderZ));
-                uv[vertexIndex] = new Vector2((float)x / renderX, (float)z / renderZ);
+                if (waterMeshLayoutDirty)
+                {
+                    waterVertices[vertexIndex].x = WaterVertexLocalX(x, renderX);
+                    waterVertices[vertexIndex].z = WaterVertexLocalZ(z, renderZ);
+                    waterUvs[vertexIndex] = new Vector2((float)x / renderX, (float)z / renderZ);
+                }
+
+                waterVertices[vertexIndex].y = SampleVertexWaterHeight(x, z, renderX, renderZ);
                 vertexIndex++;
             }
         }
 
-        var triangleIndex = 0;
-        for (var z = 0; z < renderZ; z++)
+        if (waterMeshLayoutDirty)
         {
-            for (var x = 0; x < renderX; x++)
+            var triangleIndex = 0;
+            for (var z = 0; z < renderZ; z++)
             {
-                var a = x + (renderX + 1) * z;
-                var b = a + 1;
-                var c = a + renderX + 1;
-                var d = c + 1;
+                for (var x = 0; x < renderX; x++)
+                {
+                    var a = x + (renderX + 1) * z;
+                    var b = a + 1;
+                    var c = a + renderX + 1;
+                    var d = c + 1;
 
-                triangles[triangleIndex + 0] = a;
-                triangles[triangleIndex + 1] = c;
-                triangles[triangleIndex + 2] = b;
-                triangles[triangleIndex + 3] = b;
-                triangles[triangleIndex + 4] = c;
-                triangles[triangleIndex + 5] = d;
+                    waterTriangles[triangleIndex + 0] = a;
+                    waterTriangles[triangleIndex + 1] = c;
+                    waterTriangles[triangleIndex + 2] = b;
+                    waterTriangles[triangleIndex + 3] = b;
+                    waterTriangles[triangleIndex + 4] = c;
+                    waterTriangles[triangleIndex + 5] = d;
 
-                triangleIndex += 6;
+                    triangleIndex += 6;
+                }
             }
         }
 
@@ -1307,10 +1317,13 @@ public class GeneratedGame : MonoBehaviour
         }
 
         waterMesh.Clear();
-        waterMesh.vertices = vertices;
-        waterMesh.uv = uv;
-        waterMesh.triangles = triangles;
-        waterMesh.RecalculateNormals();
+        waterMesh.vertices = waterVertices;
+        waterMesh.uv = waterUvs;
+        waterMesh.triangles = waterTriangles;
+        if (waterNeedsNormals)
+        {
+            waterMesh.RecalculateNormals();
+        }
 
         waterTexture.SetPixels(waterPixels);
         waterTexture.Apply(false, false);
@@ -1318,11 +1331,25 @@ public class GeneratedGame : MonoBehaviour
         {
             waterRenderer.sharedMaterial.mainTexture = waterTexture;
         }
+
+        waterMeshLayoutDirty = false;
     }
 
     private void EnsureWaterRenderBuffers(int renderX, int renderZ)
     {
-        if (waterTexture != null && waterTexture.width == renderX && waterTexture.height == renderZ && waterPixels != null && waterPixels.Length == renderX * renderZ)
+        var vertexCount = (renderX + 1) * (renderZ + 1);
+        var triangleCount = renderX * renderZ * 6;
+        if (waterTexture != null &&
+            waterTexture.width == renderX &&
+            waterTexture.height == renderZ &&
+            waterPixels != null &&
+            waterPixels.Length == renderX * renderZ &&
+            waterVertices != null &&
+            waterVertices.Length == vertexCount &&
+            waterUvs != null &&
+            waterUvs.Length == vertexCount &&
+            waterTriangles != null &&
+            waterTriangles.Length == triangleCount)
         {
             return;
         }
@@ -1331,6 +1358,10 @@ public class GeneratedGame : MonoBehaviour
         waterTexture.filterMode = FilterMode.Bilinear;
         waterTexture.wrapMode = TextureWrapMode.Clamp;
         waterPixels = new Color[renderX * renderZ];
+        waterVertices = new Vector3[vertexCount];
+        waterUvs = new Vector2[vertexCount];
+        waterTriangles = new int[triangleCount];
+        waterMeshLayoutDirty = true;
     }
 
     private bool HasVisibleWater()
@@ -1699,6 +1730,26 @@ public class GeneratedGame : MonoBehaviour
         material.SetFloat("_Glossiness", 0.92f);
         material.SetFloat("_Metallic", 0.02f);
         return material;
+    }
+
+    private Material CreateWaterMaterial(Color color)
+    {
+        var shader = Shader.Find("Unlit/Transparent");
+        if (shader == null)
+        {
+            shader = Shader.Find("Sprites/Default");
+        }
+
+        if (shader != null)
+        {
+            waterNeedsNormals = false;
+            var material = new Material(shader);
+            material.color = color;
+            return material;
+        }
+
+        waterNeedsNormals = true;
+        return CreateTransparentMaterial(color);
     }
 
     private void Paint(GameObject target, Color color)
